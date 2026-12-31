@@ -26,6 +26,6 @@
 <text x="242" y="260" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#ff8a1f">mail</text>
 <rect x="302" y="240" width="53" height="30" rx="15" fill="#0d141c" stroke="#ff8a1f" stroke-width="1.5"/>
 <text x="316" y="260" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#ff8a1f">cli</text>
-<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.7.1</text>
+<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.7.2</text>
 </g>
 </svg>
