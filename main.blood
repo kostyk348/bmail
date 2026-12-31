@@ -1,0 +1,744 @@
+/// bmail — Gmail API client in Blood: OAuth2 refresh, profile, message list, MIME send with
+/// attachments, auth URL and code exchange. Replaces the Python mailer for the careeressa profile.
+/// Dependencies: pkg/http + pkg/tls (nothing else).
+namespace bmail
+
+const VERSION: str = "0.1.0"
+
+const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+const API: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+const AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+const REDIRECT: str = "http://127.0.0.1:8765/"
+const SCOPES: str = "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly"
+
+const USAGE: str = """
+bmail — Gmail API client in Blood (OAuth2 refresh, profile, list, send, auth)
+
+Usage:
+  bmail check [--env FILE] [--token FILE]            refresh token, print profile and counts
+  bmail list [--limit N] [--query Q] [--format full|ids]
+  bmail send --to A [--cc B] --subject S (--body TEXT | --body-file FILE) [--attach FILE]
+  bmail auth-url [--env FILE]                        print the Google consent URL
+  bmail auth-code CODE [--env FILE] [--token FILE]   exchange a code, store the token JSON
+  bmail help | --version
+
+Defaults: --env ~/.hermes/profiles/careeressa/.env (GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET),
+--token ~/.hermes/profiles/careeressa/workspace/mailer/token.json
+(token.json: access_token, refresh_token, expires_in, scope, token_type).
+
+The access token is always refreshed from refresh_token before a call; Google refresh tokens
+created in Testing mode expire after ~7 days (invalid_grant) — re-run auth-url + auth-code.
+"""
+
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+@derive(std.Json)
+pub struct Token {
+    pub access_token: str = "",
+    pub expires_in: u64 = 0,
+    pub refresh_token: str = "",
+    pub scope: str = "",
+    pub token_type: str = "",
+    pub refresh_token_expires_in: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Profile {
+    pub emailAddress: str = "",
+    pub messagesTotal: u64 = 0,
+    pub threadsTotal: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct MsgId {
+    pub id: str = "",
+    pub threadId: str = "",
+}
+
+@derive(std.Json)
+pub struct MsgList {
+    pub messages: Vec<MsgId> = Vec.new<MsgId>(),
+    pub resultSizeEstimate: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Header {
+    pub name: str = "",
+    pub value: str = "",
+}
+
+@derive(std.Json)
+pub struct Payload {
+    pub headers: Vec<Header> = Vec.new<Header>(),
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub id: str = "",
+    pub snippet: str = "",
+    pub payload: Option<Payload> = .None,
+}
+
+@derive(std.Json)
+pub struct SendBody {
+    pub raw: str = "",
+}
+
+@derive(std.Json)
+pub struct SendResp {
+    pub id: str = "",
+    pub threadId: str = "",
+}
+
+pub fn parse_env(text: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for line in std.text.split(text.clone(), "\n") {
+        let l: str = std.text.trim(line.clone())
+        if !l.is_empty() && !std.text.starts_with(l.clone(), "#") {
+            let idx: u64 = std.text.find(l.clone(), "=") ?? 0u64
+            if idx > 0u64 {
+                let key: str = std.text.trim(l[0..idx].clone())
+                let raw: str = std.text.trim(l[idx + 1u64..l.len()].clone())
+                let v: str = raw.clone()
+                if v.len() >= 2u64 && (std.text.starts_with(v.clone(), "\"") || std.text.starts_with(v.clone(), "'")) {
+                    v = std.text.trim(v[1u64..v.len() - 1u64].clone())
+                }
+                out.push((key, v))
+            }
+        }
+    }
+    out
+}
+
+pub fn env_get(pairs: Vec<(str, str)>, key: str) -> str {
+    for p in pairs {
+        if p.0 == key {
+            return p.1.clone()
+        }
+    }
+    ""
+}
+
+/// application/x-www-form-urlencoded encoding of key/value pairs.
+pub fn form_encode(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    let first: bool = true
+    for p in pairs {
+        if !first {
+            out.push("&")
+        }
+        first = false
+        std.enc.push_percent(mut out, p.0.clone(), .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, p.1.clone(), .Form)
+    }
+    out
+}
+
+fn has_non_ascii(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b >= 0x80u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// RFC 2047 encoded-word for non-ASCII header text (=?UTF-8?B?...?=).
+pub fn rfc2047(s: str) -> str {
+    if !has_non_ascii(s.clone()) {
+        return s.clone()
+    }
+    let bytes: [u8] = s
+    "=?UTF-8?B?${std.enc.base64_str(bytes, .Standard)}?=".clone()
+}
+
+/// Wrap a base64 string at 76 characters (RFC 2045 body lines).
+pub fn wrap76(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let end: u64 = if i + 76u64 > bytes.len() { bytes.len() } else { i + 76u64 }
+        out.push(s[i..end].clone())
+        out.push("\n")
+        i = end
+    }
+    out
+}
+
+fn base64_lines(text: str) -> str {
+    let bytes: [u8] = text
+    wrap76(std.enc.base64_str(bytes, .Standard))
+}
+
+/// Build an RFC 5322 / MIME message. Text is UTF-8 base64; an optional attachment becomes
+/// multipart/mixed with a second base64 part (the caller passes the file's base64 text).
+pub fn mime_build(to: str, cc: str, subject: str, body: str, attach_name: str, attach_b64: str) -> str {
+    let has_attach: bool = !attach_name.is_empty()
+    let out = ""
+    if cc.is_empty() {
+        out.push("To: ${to}\n")
+    } else {
+        out.push("To: ${to}\nCc: ${cc}\n")
+    }
+    out.push("Subject: ${rfc2047(subject.clone())}\n")
+    out.push("MIME-Version: 1.0\n")
+    let boundary: str = "bmail-boundary-7f3a9c"
+    if has_attach {
+        out.push("Content-Type: multipart/mixed; boundary=\"${boundary}\"\n\n")
+        out.push("--${boundary}\n")
+    }
+    out.push("Content-Type: text/plain; charset=\"UTF-8\"\n")
+    out.push("Content-Transfer-Encoding: base64\n\n")
+    out.push(base64_lines(body.clone()))
+    if has_attach {
+        out.push("\n--${boundary}\n")
+        out.push("Content-Type: application/octet-stream; name=\"${attach_name}\"\n")
+        out.push("Content-Disposition: attachment; filename=\"${attach_name}\"\n")
+        out.push("Content-Transfer-Encoding: base64\n\n")
+        out.push(wrap76(attach_b64.clone()))
+        out.push("\n--${boundary}--\n")
+    }
+    out
+}
+
+/// Gmail `raw` field: base64url without padding of the MIME message.
+pub fn raw_payload(mime: str) -> str {
+    let bytes: [u8] = mime
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+fn post_form(url: str, form: str) -> Result<(u16, str), Fail> needs { http.Client } {
+    let res: Result<(u16, str), Fail> = try {
+        let req = http.ClientRequest.post(url.clone())
+            .with_header("Content-Type".clone(), "application/x-www-form-urlencoded".clone())?
+            .with_text_body(form.clone())
+            .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+            .with_max_response_bytes(4u64 * 1024u64 * 1024u64)
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        let st: u16 = resp.status
+        let text: str = resp.text() ?? ""
+        .Ok((st, text))
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err(fail_msg("invalid header for ${url}")),
+        http.ClientError.Request { kind, .. } => .Err(fail_msg("cannot reach ${url}: ${kind}")),
+        http.ClientError.Response { .. } => .Err(fail_msg("${url} refused the request")),
+    }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn gmail_get(url: str, token: str) -> Result<(u16, str), Fail> needs { http.Client } {
+    let res: Result<(u16, str), Fail> = try {
+        let req = http.ClientRequest.get(url.clone())
+            .with_bearer(token.clone())?
+            .with_timeout(http.ClientTimeout { total_ms: 30_000u64 })
+            .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        let st: u16 = resp.status
+        let text: str = resp.text() ?? ""
+        .Ok((st, text))
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err(fail_msg("invalid bearer token header")),
+        http.ClientError.Request { kind, .. } => .Err(fail_msg("cannot reach ${url}: ${kind}")),
+        http.ClientError.Response { .. } => .Err(fail_msg("${url} refused the request")),
+    }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn gmail_post_json(url: str, token: str, body: str) -> Result<(u16, str), Fail> needs { http.Client } {
+    let res: Result<(u16, str), Fail> = try {
+        let req = http.ClientRequest.post(url.clone())
+            .with_bearer(token.clone())?
+            .with_json_body(body.clone())
+            .with_timeout(http.ClientTimeout { total_ms: 60_000u64 })
+            .with_max_response_bytes(4u64 * 1024u64 * 1024u64)
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        let st: u16 = resp.status
+        let text: str = resp.text() ?? ""
+        .Ok((st, text))
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err(fail_msg("invalid bearer token header")),
+        http.ClientError.Request { kind, .. } => .Err(fail_msg("cannot reach ${url}: ${kind}")),
+        http.ClientError.Response { .. } => .Err(fail_msg("${url} refused the request")),
+    }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn snippet(text: str) -> str {
+    if text.len() > 200u64 {
+        text[0..200u64].clone()
+    } else {
+        text.clone()
+    }
+}
+
+/// Exchange the stored refresh_token for a fresh access token.
+fn refresh(cfg: Cfg) -> Result<Token, Fail> needs { http.Client } {
+    let form: str = form_encode([
+        ("client_id".clone(), cfg.client_id.clone()),
+        ("client_secret".clone(), cfg.client_secret.clone()),
+        ("refresh_token".clone(), cfg.token.refresh_token.clone()),
+        ("grant_type".clone(), "refresh_token".clone()),
+    ].to_vec())
+    let res: (u16, str) = post_form(TOKEN_URL.clone(), form)?
+    if res.0 != 200u16 {
+        return .Err(fail_msg("token refresh failed (HTTP ${res.0}): ${snippet(res.1.clone())}"))
+    }
+    let parsed: Result<Token, Fail> = try {
+        .Ok(std.json.decode<Token>(res.1.clone())?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("token endpoint returned invalid JSON: ${snippet(res.1.clone())}")),
+    }
+    match parsed {
+        .Ok(fresh) => {
+            let merged = Token {
+                access_token: fresh.access_token.clone(),
+                expires_in: fresh.expires_in,
+                refresh_token: if fresh.refresh_token.is_empty() { cfg.token.refresh_token.clone() } else { fresh.refresh_token.clone() },
+                scope: if fresh.scope.is_empty() { cfg.token.scope.clone() } else { fresh.scope.clone() },
+                token_type: if fresh.token_type.is_empty() { "Bearer".clone() } else { fresh.token_type.clone() },
+                refresh_token_expires_in: fresh.refresh_token_expires_in,
+            }
+            .Ok(merged)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub struct Cfg {
+    pub env_file: str,
+    pub token_file: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub token: Token,
+}
+
+fn read_text(path: str) -> Result<str, Fail> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot read $path")),
+        std.Malformed { .. } => .Err(fail_msg("$path is not valid UTF-8")),
+    }
+}
+
+fn write_text(path: str, text: str) -> Result<(), Fail> needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+    }
+}
+
+fn default_env_file() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => std.path.join(h.trim(), ".hermes/profiles/careeressa/.env"),
+        .None => ".env".clone(),
+    }
+}
+
+fn default_token_file() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => std.path.join(h.trim(), ".hermes/profiles/careeressa/workspace/mailer/token.json"),
+        .None => "token.json".clone(),
+    }
+}
+
+fn load_cfg(env_file: str, token_file: str) -> Result<Cfg, Fail> needs { std.sys.Fs } {
+    let env_text: str = read_text(env_file.clone())?
+    let pairs: Vec<(str, str)> = parse_env(env_text.clone())
+    let client_id: str = env_get(pairs.clone(), "GMAIL_CLIENT_ID".clone())
+    let client_secret: str = env_get(pairs.clone(), "GMAIL_CLIENT_SECRET".clone())
+    if client_id.is_empty() || client_secret.is_empty() {
+        return .Err(fail_msg("${env_file}: GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET missing"))
+    }
+    let tok_text: str = read_text(token_file.clone())?
+    let tok: Result<Token, Fail> = try {
+        .Ok(std.json.decode<Token>(tok_text.clone())?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("${token_file}: not a valid token JSON")),
+    }
+    match tok {
+        .Ok(t) => if t.refresh_token.is_empty() {
+            .Err(fail_msg("${token_file}: refresh_token is empty (run bmail auth-url + auth-code)"))
+        } else {
+            .Ok(Cfg { env_file: env_file.clone(), token_file: token_file.clone(), client_id: client_id, client_secret: client_secret, token: t })
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn save_token(cfg: Cfg, tok: Token) -> Result<(), Fail> needs { std.sys.Fs } {
+    write_text(cfg.token_file.clone(), std.json.encode(tok))
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+struct Opts {
+    cmd: str,
+    env_file: str,
+    token_file: str,
+    to: str,
+    cc: str,
+    subject: str,
+    body: str,
+    body_file: str,
+    attach: str,
+    limit: u64,
+    query: str,
+    format: str,
+    code: str,
+}
+
+fn parse_args(args: Vec<str>) -> Result<Opts, Fail> needs { std.sys.Env } {
+    let o = Opts {
+        cmd: "", env_file: default_env_file(), token_file: default_token_file(),
+        to: "", cc: "", subject: "", body: "", body_file: "", attach: "",
+        limit: 10u64, query: "", format: "full".clone(), code: "",
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--env" || a == "--token" || a == "--to" || a == "--cc" || a == "--subject" || a == "--body" || a == "--body-file" || a == "--attach" || a == "--limit" || a == "--query" || a == "--format" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("$a needs a value"))
+            }
+            let v: str = args[i + 1].clone()
+            if a == "--env" {
+                o.env_file = v
+            } else if a == "--token" {
+                o.token_file = v
+            } else if a == "--to" {
+                o.to = v
+            } else if a == "--cc" {
+                o.cc = v
+            } else if a == "--subject" {
+                o.subject = v
+            } else if a == "--body" {
+                o.body = v
+            } else if a == "--body-file" {
+                o.body_file = v
+            } else if a == "--attach" {
+                o.attach = v
+            } else if a == "--query" {
+                o.query = v
+            } else if a == "--format" {
+                o.format = v
+            } else {
+                let parsed: Result<u64, Fail> = try {
+                    .Ok(std.num.parse_u64(v.clone())?)
+                } catch {
+                    std.Malformed { .. } => .Err(fail_msg("--limit expects a number")),
+                    std.Overflow { .. } => .Err(fail_msg("--limit is too large")),
+                }
+                match parsed {
+                    .Ok(n) => { o.limit = n }
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            i += 2u64
+        } else if o.cmd.is_empty() {
+            o.cmd = a.clone()
+            i += 1u64
+        } else if o.code.is_empty() {
+            o.code = a.clone()
+            i += 1u64
+        } else {
+            return .Err(fail_msg("unexpected argument '$a'"))
+        }
+    }
+    .Ok(o)
+}
+
+fn header_value(m: Message, want: str) -> str {
+    match m.payload {
+        .Some(p) => {
+            for h in p.headers {
+                if h.name == want {
+                    return h.value.clone()
+                }
+            }
+            ""
+        }
+        .None => "".clone(),
+    }
+}
+
+fn cmd_check(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, http.Client } {
+    let cfg: Cfg = load_cfg(o.env_file.clone(), o.token_file.clone())?
+    let fresh: Token = refresh(cfg.clone())?
+    let p_res: (u16, str) = gmail_get("${API}/profile".clone(), fresh.access_token.clone())?
+    if p_res.0 != 200u16 {
+        return .Err(fail_msg("profile failed (HTTP ${p_res.0}): ${snippet(p_res.1.clone())}"))
+    }
+    let p: Result<Profile, Fail> = try {
+        .Ok(std.json.decode<Profile>(p_res.1.clone())?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("profile: invalid JSON")),
+    }
+    match p {
+        .Ok(prof) => .Ok("ok: ${prof.emailAddress}\nmessages: ${prof.messagesTotal} · threads: ${prof.threadsTotal}\n"),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_list(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, http.Client } {
+    let cfg: Cfg = load_cfg(o.env_file.clone(), o.token_file.clone())?
+    let fresh: Token = refresh(cfg.clone())?
+    let q: str = if o.query.is_empty() { "".clone() } else { "&q=${o.query}".clone() }
+    let url: str = "${API}/messages?maxResults=${o.limit}${q}"
+    let l_res: (u16, str) = gmail_get(url, fresh.access_token.clone())?
+    if l_res.0 != 200u16 {
+        return .Err(fail_msg("list failed (HTTP ${l_res.0}): ${snippet(l_res.1.clone())}"))
+    }
+    let list: Result<MsgList, Fail> = try {
+        .Ok(std.json.decode<MsgList>(l_res.1.clone())?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("list: invalid JSON")),
+    }
+    let msgs: MsgList = match list {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    if msgs.messages.len() == 0u64 {
+        return .Ok("no messages\n")
+    }
+    let out = ""
+    for m in msgs.messages {
+        if o.format == "ids" {
+            out.push("${m.id}\n")
+        } else {
+            let one: (u16, str) = gmail_get("${API}/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date".clone(), fresh.access_token.clone())?
+            let parsed: Result<Message, Fail> = try {
+                .Ok(std.json.decode<Message>(one.1.clone())?)
+            } catch {
+                std.json.Bad { .. } => .Err(fail_msg("message ${m.id}: invalid JSON")),
+            }
+            match parsed {
+                .Ok(full) => out.push("${m.id}\t${header_value(full.clone(), "Date".clone())}\t${header_value(full.clone(), "From".clone())}\t${header_value(full.clone(), "Subject".clone())}\n"),
+                .Err(e) => out.push("${m.id}\t(error: ${e.message})\n"),
+            }
+        }
+    }
+    .Ok(out)
+}
+
+fn cmd_send(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.sys.Process, http.Client } {
+    if o.to.is_empty() || o.subject.is_empty() {
+        return .Err(fail_msg("send needs --to and --subject"))
+    }
+    let cfg: Cfg = load_cfg(o.env_file.clone(), o.token_file.clone())?
+    let body: str = if !o.body_file.is_empty() {
+        read_text(o.body_file.clone())?
+    } else {
+        o.body.clone()
+    }
+    if body.is_empty() {
+        return .Err(fail_msg("send needs --body or --body-file"))
+    }
+    let attach_name: str = if o.attach.is_empty() { "".clone() } else { std.text.trim(sh("basename -- '${o.attach}' 2>/dev/null")) }
+    let attach_b64: str = if o.attach.is_empty() { "".clone() } else {
+        let b: str = std.text.replace(sh("base64 -w 0 '${o.attach}' 2>/dev/null"), "\n", "")
+        if b.is_empty() {
+            return .Err(fail_msg("cannot read attachment ${o.attach}"))
+        }
+        b
+    }
+    let fresh: Token = refresh(cfg.clone())?
+    let mime: str = mime_build(o.to.clone(), o.cc.clone(), o.subject.clone(), body.clone(), attach_name.clone(), attach_b64.clone())
+    let raw: str = raw_payload(mime.clone())
+    let payload: str = std.json.encode(SendBody { raw: raw })
+    let s_res: (u16, str) = gmail_post_json("${API}/messages/send".clone(), fresh.access_token.clone(), payload)?
+    if s_res.0 != 200u16 {
+        return .Err(fail_msg("send failed (HTTP ${s_res.0}): ${snippet(s_res.1.clone())}"))
+    }
+    let resp: Result<SendResp, Fail> = try {
+        .Ok(std.json.decode<SendResp>(s_res.1.clone())?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("send: invalid JSON response")),
+    }
+    match resp {
+        .Ok(r) => .Ok("sent: id ${r.id} (thread ${r.threadId}) to ${o.to}\n"),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_auth_url(o: Opts) -> Result<str, Fail> needs { std.sys.Fs } {
+    let env_text: str = read_text(o.env_file.clone())?
+    let pairs: Vec<(str, str)> = parse_env(env_text.clone())
+    let client_id: str = env_get(pairs.clone(), "GMAIL_CLIENT_ID".clone())
+    if client_id.is_empty() {
+        return .Err(fail_msg("${o.env_file}: GMAIL_CLIENT_ID missing"))
+    }
+    let q: str = form_encode([
+        ("client_id".clone(), client_id.clone()),
+        ("redirect_uri".clone(), REDIRECT.clone()),
+        ("response_type".clone(), "code".clone()),
+        ("scope".clone(), SCOPES.clone()),
+        ("access_type".clone(), "offline".clone()),
+        ("prompt".clone(), "consent".clone()),
+    ].to_vec())
+    .Ok("${AUTH_URL}?${q}\n")
+}
+
+fn cmd_auth_code(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, http.Client } {
+    if o.code.is_empty() {
+        return .Err(fail_msg("auth-code needs the CODE from the redirect URL"))
+    }
+    let env_text: str = read_text(o.env_file.clone())?
+    let pairs: Vec<(str, str)> = parse_env(env_text.clone())
+    let client_id: str = env_get(pairs.clone(), "GMAIL_CLIENT_ID".clone())
+    let client_secret: str = env_get(pairs.clone(), "GMAIL_CLIENT_SECRET".clone())
+    if client_id.is_empty() || client_secret.is_empty() {
+        return .Err(fail_msg("${o.env_file}: GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET missing"))
+    }
+    let form: str = form_encode([
+        ("code".clone(), o.code.clone()),
+        ("client_id".clone(), client_id.clone()),
+        ("client_secret".clone(), client_secret.clone()),
+        ("redirect_uri".clone(), REDIRECT.clone()),
+        ("grant_type".clone(), "authorization_code".clone()),
+    ].to_vec())
+    let res: (u16, str) = post_form(TOKEN_URL.clone(), form)?
+    if res.0 != 200u16 {
+        return .Err(fail_msg("code exchange failed (HTTP ${res.0}): ${snippet(res.1.clone())}"))
+    }
+    let parsed: Result<Token, Fail> = try {
+        .Ok(std.json.decode<Token>(res.1.clone())?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("token endpoint returned invalid JSON")),
+    }
+    match parsed {
+        .Ok(tok) => {
+            let rt: str = if tok.refresh_token.is_empty() { "MISSING".clone() } else { "present".clone() }
+            write_text(o.token_file.clone(), std.json.encode(tok.clone()))?
+            .Ok("token stored in ${o.token_file} (refresh_token ${rt}, expires_in ${tok.expires_in}s)\n")
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Unaudited } {
+        let args: Vec<str> = std.os.args()
+        let o: Opts = match parse_args(args) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bmail: ${e.message}")
+                return 2u8
+            }
+        }
+        if o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h" {
+            return emit(USAGE)
+        }
+        if o.cmd == "--version" || o.cmd == "-V" {
+            return emit("bmail ${VERSION}\n")
+        }
+        let res: Result<str, Fail> = if o.cmd == "check" {
+            cmd_check(o)
+        } else if o.cmd == "list" {
+            cmd_list(o)
+        } else if o.cmd == "send" {
+            cmd_send(o)
+        } else if o.cmd == "auth-url" {
+            cmd_auth_url(o)
+        } else if o.cmd == "auth-code" {
+            cmd_auth_code(o)
+        } else {
+            .Err(fail_msg("unknown command '${o.cmd}' (try: bmail help)"))
+        }
+        match res {
+            .Ok(t) => emit(t),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bmail: ${e.message}")
+                1u8
+            }
+        }
+    }
+}
+
+test "parse_env reads KEY=VALUE lines, strips quotes, skips comments" {
+    let pairs: Vec<(str, str)> = parse_env("# comment\nGMAIL_CLIENT_ID=abc123\nGMAIL_CLIENT_SECRET=\"s3cr3t\"\n\nEMPTY=\n".clone())
+    assert pairs.len() == 3u64
+    assert env_get(pairs.clone(), "GMAIL_CLIENT_ID".clone()) == "abc123"
+    assert env_get(pairs.clone(), "GMAIL_CLIENT_SECRET".clone()) == "s3cr3t"
+    assert env_get(pairs.clone(), "NOPE".clone()) == ""
+}
+
+test "form_encode percent-encodes values and joins with &" {
+    let f: str = form_encode([("grant_type".clone(), "refresh_token".clone()), ("scope".clone(), "a b".clone())].to_vec())
+    assert f == "grant_type=refresh_token&scope=a+b"
+}
+
+test "rfc2047 encodes non-ASCII and leaves ASCII alone" {
+    assert rfc2047("Hello".clone()) == "Hello"
+    assert rfc2047("Привет".clone()) == "=?UTF-8?B?0J/RgNC40LLQtdGC?="
+}
+
+test "mime_build produces headers, base64 body and multipart attachment" {
+    let m: str = mime_build("a@example.com".clone(), "".clone(), "Hi".clone(), "Hello world".clone(), "".clone(), "".clone())
+    assert std.text.starts_with(m.clone(), "To: a@example.com\nSubject: Hi\nMIME-Version: 1.0\nContent-Type: text/plain; charset=\"UTF-8\"\nContent-Transfer-Encoding: base64\n\n")
+    assert std.text.contains(m.clone(), "SGVsbG8gd29ybGQ=")
+    assert !std.text.contains(m.clone(), "multipart")
+    let a: str = mime_build("a@example.com".clone(), "b@example.com".clone(), "Файл".clone(), "body".clone(), "cv.pdf".clone(), "AQID".clone())
+    assert std.text.contains(a.clone(), "Cc: b@example.com")
+    assert std.text.contains(a.clone(), "Subject: =?UTF-8?B?")
+    assert std.text.contains(a.clone(), "multipart/mixed")
+    assert std.text.contains(a.clone(), "filename=\"cv.pdf\"")
+    assert std.text.contains(a.clone(), "AQID")
+}
+
+fn sh(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh".clone())
+    cmd.args = ["-c".clone(), script.clone()].to_vec()
+    let res: Result<str, Fail> = try {
+        let o: std.sys.Output = std.sys.Process.run(cmd)?
+        .Ok(o.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .Ok("".clone()),
+        std.sys.Nonzero { .. } => .Ok("".clone()),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+test "wrap76 and raw_payload wrap and url-encode" {
+    let long: str = std.enc.base64_str([65u8; 100].to_vec(), .Standard)
+    let w: str = wrap76(long.clone())
+    let lines: Vec<str> = std.text.split(w.clone(), "\n")
+    assert lines[0].len == 76u64
+    assert raw_payload("a".clone()) == "YQ"
+    assert raw_payload("ab".clone()) == "YWI"
+}
