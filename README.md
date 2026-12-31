@@ -10,6 +10,12 @@
 
 `bmail` talks to Gmail's REST API directly with `pkg/http` + `pkg/tls`. It reads the same credentials as the old Python mailer (`~/.hermes/profiles/careeressa/.env` for `GMAIL_CLIENT_ID` / `GMAIL_CLIENT_SECRET`, and `~/.hermes/profiles/careeressa/workspace/mailer/token.json` for the OAuth token), so it is a drop-in replacement for `check` / `list` / `send`.
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="bmail terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="bmail pipeline" width="100%"></p>
+
 ## Build and run
 
 ```sh
